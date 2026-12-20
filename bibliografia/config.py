@@ -23,6 +23,7 @@ DEFAULT_SETTINGS = {
     "rpm_generate": 8,  # peticiones por minuto para generación (nivel gratuito)
     "rpm_embed": 60,
     "tpm_embed": 25000,  # tokens por minuto para embeddings (nivel gratuito ~30k)
+    "request_timeout": 300,  # segundos máximos de espera por respuesta de Gemini
     "auto_process": True,  # analizar con Gemini automáticamente tras escanear
     "scan_on_start": True,  # buscar PDFs nuevos al abrir la app
     "theme": "auto",

@@ -21,7 +21,7 @@ os.environ["GEMINI_API_KEY"] = "test-key"
 import numpy as np  # noqa: E402
 import pymupdf  # noqa: E402
 
-from bibliografia import api as api_mod, chats, db, gemini, processing, scanner, search  # noqa: E402
+from bibliografia import api as api_mod, chats, db, diagnostics, gemini, processing, scanner, search  # noqa: E402
 
 VOCAB = ["conductancia", "espín", "órbita", "rashba", "anillo", "cuántico", "superconductor",
          "grafeno", "fonón", "láser", "aharonov", "bohm", "flujo", "temperatura"]
@@ -37,10 +37,18 @@ class FakeService(gemini.GeminiService):
     def available(self):
         return True
 
+    fail_next = None  # diagnóstico que debe devolver el próximo análisis
+
+    def prepare_file(self, paper_id, cancel=None):
+        return {"uri": "https://fake/files/1", "uploaded": True, "size": 1000, "seconds": 0.1}
+
     def embed(self, texts, task_type, cancel=None):
         return [fake_vector(t) for t in texts]
 
     def analyze_paper(self, paper_id, cancel=None):
+        if self.fail_next:
+            info, self.fail_next = self.fail_next, None
+            raise gemini.GeminiError(info)
         with db.session() as conn:
             row = conn.execute("SELECT filename FROM papers WHERE id=?", (paper_id,)).fetchone()
         return gemini.PaperInfo(
@@ -184,6 +192,118 @@ class BackendTest(unittest.TestCase):
 
         state = self.api.get_state()["data"]
         self.assertEqual(state["counts"]["total"], 3)
+
+    def test_failures_are_diagnosed(self):
+        fake = processing.service
+        lib = os.path.join(TMP, "Fallos")
+        os.makedirs(lib)
+        for name in ("uno", "dos", "tres"):
+            make_pdf(os.path.join(lib, name + ".pdf"), [name + " texto de prueba " * 30])
+        settings_before = dict(api_mod.config.load_settings())
+        api_mod.config.save_settings({"auto_process": False})
+        root = None
+        try:
+            root = self.api.add_root(lib, "Fallos")["data"]
+            self.wait_jobs()
+            ids = [p["id"] for p in self.api.get_papers({"root_id": root["id"]})["data"]]
+            counts = self.api.status_counts({"root_id": root["id"]})["data"]
+            self.assertEqual(counts["pending"], 3)
+
+            # 1) un PDF que Gemini rechaza: se registra la causa y se sigue con el resto
+            fake.fail_next = diagnostics.make("blocked", message="Bloqueado por recitación", raw="finish_reason=RECITATION")
+            self.api._jobs.submit("process", ids)
+            self.wait_jobs()
+            counts = self.api.status_counts({"root_id": root["id"]})["data"]
+            self.assertEqual((counts["error"], counts["analyzed"]), (1, 2))
+            failed = self.api.get_papers({"root_id": root["id"], "status": "error"})["data"]
+            self.assertEqual(len(failed), 1)
+            paper = self.api.get_paper(failed[0]["id"])["data"]
+            self.assertEqual(paper["error_kind"], "blocked")
+            self.assertEqual(paper["error_step"], "analysis")
+            self.assertEqual(paper["error_detail"]["raw"], "finish_reason=RECITATION")
+            self.assertTrue(any(not e["ok"] for e in paper["log"]))
+            proc = self.api.get_processing()["data"]
+            self.assertEqual(proc["groups"][0]["kind"], "blocked")
+            self.assertEqual(proc["job"]["last_run"]["failed"], 1)
+
+            # 2) reintentar: ahora funciona y el error desaparece
+            self.assertEqual(self.api.retry_failed("blocked")["data"], 1)
+            self.wait_jobs()
+            paper = self.api.get_paper(failed[0]["id"])["data"]
+            self.assertEqual((paper["meta_status"], paper["error_kind"]), ("done", ""))
+
+            # 3) cuota diaria agotada: se pausa el proceso con el motivo
+            self.api.reanalyze(None, "legacy")
+            self.wait_jobs()
+            with db.session() as conn:
+                conn.execute("UPDATE papers SET meta_status='pending', embed_status='pending' WHERE root_id=?",
+                             (root["id"],))
+            fake.fail_next = diagnostics.make("quota_day", raw="GenerateRequestsPerDay")
+            self.api._jobs.submit("process", None)
+            self.wait_jobs()
+            job = self.api.get_job()["data"]
+            self.assertEqual(job["paused"]["kind"], "quota_day")
+            self.assertEqual(job["last_run"]["ok"], 0)
+        finally:
+            api_mod.config.save_settings({"auto_process": settings_before["auto_process"]})
+            if root:
+                self.api.remove_root(root["id"])
+
+    def test_classify(self):
+        class FakeAPIError(Exception):
+            def __init__(self, code, message, details):
+                super().__init__(message)
+                self.code, self.message, self.details, self.status = code, message, details, None
+        day = FakeAPIError(429, "Quota exceeded", {"error": {"details": [
+            {"violations": [{"quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier", "quotaValue": "20"}]},
+            {"retryDelay": "41s"}]}})
+        info = diagnostics.classify(day, model="gemini-x")
+        self.assertEqual(info["kind"], "quota_day")
+        self.assertTrue(info["stop"])
+        self.assertIn("20", info["message"])
+        minute = FakeAPIError(429, "Quota exceeded", {"error": {"details": [{"retryDelay": "12s"}]}})
+        info = diagnostics.classify(minute)
+        self.assertEqual((info["kind"], info["retry_after"]), ("rate_limit", 12.0))
+        self.assertEqual(diagnostics.classify(FakeAPIError(400, "API key not valid", {}))["kind"], "auth")
+        self.assertEqual(diagnostics.classify(FakeAPIError(404, "models/x is not found", {}))["kind"], "model")
+        self.assertEqual(diagnostics.classify(FakeAPIError(400, "The input token count exceeds the maximum", {}))["kind"], "tokens")
+        self.assertEqual(diagnostics.classify(FakeAPIError(503, "overloaded", {}))["kind"], "server")
+
+        class ConnectError(Exception):
+            pass
+
+        class ReadTimeout(Exception):
+            pass
+        self.assertEqual(diagnostics.classify(ConnectError("boom"))["kind"], "network")
+        self.assertEqual(diagnostics.classify(ReadTimeout("slow"))["kind"], "timeout")
+
+    def test_call_retries_then_reports(self):
+        svc = gemini.GeminiService()
+        calls = []
+
+        class Err(Exception):
+            code, message, details, status = 503, "overloaded", {}, None
+
+        def fn():
+            calls.append(1)
+            if len(calls) < 2:
+                raise Err()
+            return "ok"
+        gemini.GeminiService.ATTEMPTS = dict(gemini.GeminiService.ATTEMPTS)
+        old_sleep = gemini._sleep
+        gemini._sleep = lambda *a, **k: None
+        try:
+            self.assertEqual(svc._call("meta", fn), "ok")
+            calls.clear()
+
+            def always():
+                raise Err()
+            with self.assertRaises(gemini.GeminiError) as ctx:
+                svc._call("meta", always)
+            self.assertEqual(ctx.exception.info["kind"], "server")
+            self.assertEqual(ctx.exception.info["attempts"], 4)
+        finally:
+            gemini._sleep = old_sleep
 
     def test_fts_query_is_safe(self):
         self.assertEqual(db.fts_query('spin-orbit "Rashba coupling" AND ('),

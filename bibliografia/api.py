@@ -9,8 +9,8 @@ import threading
 import time
 import traceback
 
-from . import __version__, chats, config, db, processing, scanner, search
-from .gemini import GeminiError, service
+from . import __version__, chats, config, db, diagnostics, processing, scanner, search
+from .gemini import GeminiError, reporting, service
 
 try:
     import webview
@@ -46,7 +46,8 @@ class Jobs:
         self.cancel = threading.Event()
         self.lock = threading.Lock()
         self.status = {"running": False, "kind": "", "label": "", "current": 0, "total": 0,
-                       "detail": "", "errors": [], "report": None, "queued": 0}
+                       "detail": "", "step": "", "paper_id": None, "errors": [], "report": None,
+                       "queued": 0, "ok": 0, "failed": 0, "eta": None, "paused": None, "last_run": None}
         self._last_emit = 0
         threading.Thread(target=self._worker, daemon=True).start()
 
@@ -91,7 +92,8 @@ class Jobs:
                 with self.lock:
                     self.status["errors"].append(str(exc))
             finally:
-                self._update(force=True, running=False, kind="", label="", detail="")
+                self._update(force=True, running=False, kind="", label="", detail="", step="", paper_id=None,
+                             eta=None)
                 self.emit("library_changed", {})
                 self.q.task_done()
 
@@ -127,39 +129,71 @@ class Jobs:
 
     def _process(self, paper_ids):
         if not service.available():
-            with self.lock:
-                self.status["errors"].append("Añade tu clave de Gemini en Ajustes para analizar los artículos.")
+            info = diagnostics.make("auth", message="Añade tu clave de Gemini en Ajustes para analizar los artículos.")
+            self._update(force=True, paused=info)
             return
         with self.lock:
-            self.status["errors"] = []
-        items = processing.pending_papers() if not paper_ids else [{"id": i} for i in paper_ids]
+            self.status.update(errors=[], ok=0, failed=0, paused=None, eta=None)
+        if paper_ids:
+            items = [{"id": i} for i in paper_ids]
+        else:
+            items = processing.pending_papers()
         n = len(items)
-        failures = 0
-        for i, item in enumerate(items):
-            if self.cancel.is_set():
-                break
-            name = item.get("title") or item.get("filename") or ""
-            self._update(force=True, running=True, kind="process", label="Analizando con Gemini",
-                         current=i, total=n, detail=name)
-            try:
-                processing.process_paper(item["id"], cancel=self.cancel)
-                failures = 0
-                self.emit("paper_changed", {"id": item["id"]})
-            except GeminiError as exc:
-                msg = str(exc)
-                if msg == "Cancelado":
+        t_start = time.monotonic()
+        consecutive = {}
+        stopped = None
+        ok = failed = 0
+
+        def on_report(text):
+            self._update(step=text)
+
+        with reporting(on_report):
+            for i, item in enumerate(items):
+                if self.cancel.is_set():
+                    stopped = diagnostics.make("cancelled")
                     break
-                with self.lock:
-                    self.status["errors"].append(f"{name}: {msg}")
-                failures += 1
-                # Clave inválida, cuota agotada o muchos fallos seguidos: se para y
-                # se continuará en el próximo escaneo (nada se pierde).
-                if "clave" in msg.lower() or "límite" in msg or failures >= 3:
+                with db.session() as conn:
+                    row = conn.execute("SELECT title, filename FROM papers WHERE id=?", (item["id"],)).fetchone()
+                if row is None:
+                    continue
+                name = row["title"] or row["filename"] or ""
+                done = ok + failed
+                eta = None
+                if done:
+                    eta = int((time.monotonic() - t_start) / done * (n - i))
+                self._update(force=True, running=True, kind="process", label="Analizando con Gemini",
+                             current=i, total=n, detail=name, paper_id=item["id"], step="Preparando…", eta=eta)
+                try:
+                    processing.process_paper(item["id"], cancel=self.cancel)
+                    ok += 1
+                    consecutive = {}
+                    self.emit("paper_changed", {"id": item["id"]})
+                except GeminiError as exc:
+                    info = exc.info
+                    kind = info.get("kind")
+                    if kind == "cancelled":
+                        stopped = info
+                        break
+                    failed += 1
                     with self.lock:
-                        self.status["errors"].append(
-                            "Análisis en pausa. Lo pendiente se retomará la próxima vez.")
-                    break
-        self._update(force=True, current=n, total=n)
+                        self.status["errors"].append(f"{name}: {info.get('message')}")
+                    self.emit("paper_changed", {"id": item["id"]})
+                    consecutive[kind] = consecutive.get(kind, 0) + 1
+                    # Si el problema es general (cuota, clave, modelo, red caída...), seguir solo
+                    # gastaría tiempo: se pausa y lo pendiente se retoma la próxima vez.
+                    if info.get("stop") or (kind in ("server", "timeout", "network", "unknown")
+                                            and consecutive[kind] >= 3):
+                        stopped = info
+                        break
+                finally:
+                    self._update(ok=ok, failed=failed)
+        last_run = {"ok": ok, "failed": failed, "total": n, "finished_at": db.now(),
+                    "seconds": int(time.monotonic() - t_start),
+                    "stopped": stopped if stopped and stopped.get("kind") != "cancelled" else None,
+                    "cancelled": bool(stopped and stopped.get("kind") == "cancelled")}
+        self._update(force=True, current=ok + failed, total=n, last_run=last_run,
+                     paused=last_run["stopped"])
+        self.emit("processing_done", last_run)
 
 
 class Api:
@@ -222,12 +256,9 @@ class Api:
             lists = [dict(r) for r in conn.execute(
                 "SELECT l.*, (SELECT COUNT(*) FROM list_papers lp JOIN papers p ON p.id=lp.paper_id "
                 "WHERE lp.list_id=l.id AND p.missing=0) AS n FROM lists l ORDER BY l.name COLLATE NOCASE")]
-            counts = dict(conn.execute(
-                "SELECT COUNT(*) AS total, "
-                "SUM(CASE WHEN meta_status IN ('done','legacy') THEN 1 ELSE 0 END) AS analyzed, "
-                "SUM(CASE WHEN embed_status='done' THEN 1 ELSE 0 END) AS embedded, "
-                "SUM(CASE WHEN meta_status='error' THEN 1 ELSE 0 END) AS errors "
-                "FROM papers WHERE missing=0").fetchone())
+            counts = search.status_counts()
+            counts["embedded"] = conn.execute(
+                "SELECT COUNT(*) FROM papers WHERE missing=0 AND embed_status='done'").fetchone()[0]
             counts["snippets"] = conn.execute("SELECT COUNT(*) FROM snippets").fetchone()[0]
             counts["missing"] = conn.execute("SELECT COUNT(*) FROM papers WHERE missing=1").fetchone()[0]
         return {
@@ -345,7 +376,135 @@ class Api:
         self._attach_lists(papers)
         return papers
 
+    @exposed
+    def status_counts(self, filters=None):
+        return search.status_counts(filters)
+
+    # -- procesamiento y diagnóstico ----------------------------------------------
+    @exposed
+    def get_processing(self):
+        """Todo lo que muestra la pantalla «Procesamiento»."""
+        with db.session() as conn:
+            failed = [dict(r) for r in conn.execute(
+                "SELECT id, title, filename, size, n_pages, has_text, meta_status, embed_status, meta_error, "
+                "error_kind, error_step, error_detail, error_at, fail_count FROM papers p "
+                f"WHERE missing=0 AND {db.status_sql('error')} ORDER BY error_at DESC")]
+            log = [dict(r) for r in conn.execute(
+                "SELECT l.id, l.paper_id, l.ts, l.step, l.ok, l.kind, l.message, l.duration, "
+                "p.title, p.filename FROM process_log l LEFT JOIN papers p ON p.id=l.paper_id "
+                "ORDER BY l.id DESC LIMIT 150")]
+            pending = conn.execute(
+                f"SELECT COUNT(*) FROM papers p WHERE missing=0 AND {db.status_sql('pending')}").fetchone()[0]
+            tokens = conn.execute("SELECT COALESCE(SUM(analysis_tokens),0) FROM papers").fetchone()[0]
+            day = conn.execute("SELECT COUNT(*) FROM process_log WHERE step='analysis' AND ts >= ?",
+                               (db.now()[:10],)).fetchone()[0]
+        groups = {}
+        for f in failed:
+            try:
+                f["error_detail"] = json.loads(f["error_detail"] or "{}")
+            except ValueError:
+                f["error_detail"] = {}
+            kind = f["error_kind"] or "unknown"
+            title, hint, _ = diagnostics.KINDS.get(kind, diagnostics.KINDS["unknown"])
+            g = groups.setdefault(kind, {"kind": kind, "title": title, "hint": hint, "count": 0,
+                                         "permanent": kind in diagnostics.PERMANENT})
+            g["count"] += 1
+        for entry in log:
+            entry["step_name"] = processing.STEP_NAMES.get(entry["step"], entry["step"])
+        settings = config.load_settings()
+        return {
+            "counts": search.status_counts(),
+            "pending": pending,
+            "failed": failed,
+            "groups": sorted(groups.values(), key=lambda g: -g["count"]),
+            "log": log,
+            "job": self._jobs.snapshot(),
+            "tokens_total": tokens,
+            "analyses_today": day,
+            "models": {k: settings.get(k) for k in ("index_model", "chat_model", "embed_model")},
+            "limits": {k: settings.get(k) for k in ("rpm_generate", "rpm_embed", "tpm_embed", "request_timeout")},
+            "has_api_key": bool(config.get_api_key()),
+        }
+
+    @exposed
+    def retry_failed(self, kind=None, paper_ids=None):
+        """Vuelve a poner en cola los artículos con error (todos, de un tipo o algunos)."""
+        where, params = [db.status_sql("error")], []
+        if kind:
+            where.append("p.error_kind=?")
+            params.append(kind)
+        if paper_ids:
+            where.append("p.id IN (%s)" % ",".join("?" * len(paper_ids)))
+            params += [int(i) for i in paper_ids]
+        with db.session() as conn:
+            ids = [r["id"] for r in conn.execute(
+                f"SELECT p.id FROM papers p WHERE missing=0 AND {' AND '.join(where)}", params)]
+            for pid in ids:
+                conn.execute("UPDATE papers SET meta_status=CASE WHEN meta_status='error' THEN 'pending' "
+                             "ELSE meta_status END, embed_status=CASE WHEN embed_status='error' THEN 'pending' "
+                             "ELSE embed_status END WHERE id=?", (pid,))
+        if ids:
+            self._jobs.submit("process", ids)
+        return len(ids)
+
+    @exposed
+    def clear_log(self):
+        with db.session() as conn:
+            conn.execute("DELETE FROM process_log")
+        return True
+
+    @exposed
+    def diagnose(self):
+        """Comprueba paso a paso la conexión con Gemini y los modelos configurados."""
+        settings = config.load_settings()
+        checks = []
+
+        def check(name, fn):
+            t0 = time.monotonic()
+            try:
+                msg = fn()
+                checks.append({"name": name, "ok": True, "message": msg or "Correcto",
+                               "ms": int((time.monotonic() - t0) * 1000)})
+                return True
+            except GeminiError as exc:
+                checks.append({"name": name, "ok": False, "message": str(exc), "info": exc.info,
+                               "ms": int((time.monotonic() - t0) * 1000)})
+            except Exception as exc:  # noqa: BLE001
+                info = diagnostics.classify(exc)
+                checks.append({"name": name, "ok": False, "message": info["message"], "info": info,
+                               "ms": int((time.monotonic() - t0) * 1000)})
+            return False
+
+        if not config.get_api_key():
+            checks.append({"name": "Clave de la API", "ok": False, "message": "No hay ninguna clave guardada.",
+                           "info": diagnostics.make("auth")})
+            return checks
+        models = []
+
+        def list_ok():
+            models.extend(service.list_models())
+            return f"Conectado. {len(models)} modelos disponibles para tu clave."
+        if not check("Conexión con Google y clave", list_ok):
+            return checks
+        names = {m["name"] for m in models}
+        for key, label in (("index_model", "Modelo de análisis"), ("chat_model", "Modelo de chat"),
+                           ("embed_model", "Modelo de embeddings")):
+            model = settings.get(key) or ""
+
+            def exists(model=model):
+                if model in names:
+                    return "Disponible para tu clave."
+                if model.endswith("-latest"):
+                    return "Alias: Google lo dirige al modelo vigente (se comprueba en la respuesta de prueba)."
+                raise GeminiError(diagnostics.make("model", message=f"«{model}» no aparece entre tus modelos."))
+            check(f"{label}: {model}", exists)
+        check("Respuesta de prueba del modelo de análisis",
+              lambda: "Respondió: " + service.ping(settings.get("index_model")))
+        check("Embedding de prueba", lambda: f"Vector de {len(service.embed(['prueba'], 'RETRIEVAL_QUERY')[0])} dimensiones")
+        return checks
+
     def _attach_lists(self, papers):
+        """Añade a cada artículo sus listas y el nombre legible de su error (si lo hay)."""
         if not papers:
             return
         with db.session() as conn:
@@ -354,6 +513,9 @@ class Api:
                 membership.setdefault(r["paper_id"], []).append(r["list_id"])
         for p in papers:
             p["lists"] = membership.get(p["id"], [])
+            if p.get("error_kind"):
+                p["error_title"] = diagnostics.KINDS.get(p["error_kind"], diagnostics.KINDS["unknown"])[0]
+                p["error_step_name"] = processing.STEP_NAMES.get(p.get("error_step"), "")
 
     @exposed
     def get_paper(self, paper_id):
@@ -366,6 +528,16 @@ class Api:
                                                (row["id"],)).fetchone()[0]
             root = conn.execute("SELECT name FROM roots WHERE id=?", (row["root_id"],)).fetchone()
             paper["root_name"] = root["name"] if root else ""
+        with db.session() as conn:
+            paper["log"] = [dict(r) for r in conn.execute(
+                "SELECT ts, step, ok, kind, message, duration FROM process_log WHERE paper_id=? "
+                "ORDER BY id DESC LIMIT 20", (row["id"],))]
+        for entry in paper["log"]:
+            entry["step_name"] = processing.STEP_NAMES.get(entry["step"], entry["step"])
+        if paper.get("error_kind"):
+            title, hint, _ = diagnostics.KINDS.get(paper["error_kind"], diagnostics.KINDS["unknown"])
+            paper["error_detail"].setdefault("title", title)
+            paper["error_detail"].setdefault("hint", hint)
         paper["folder"] = os.path.dirname(paper["path"] or "")
         paper["chats"] = chats.list_chats(paper["id"])
         return paper

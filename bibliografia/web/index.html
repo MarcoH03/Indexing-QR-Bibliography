@@ -12,26 +12,24 @@
 <body>
 <div id="app">
   <aside id="sidebar">
-    <div class="brand">Biblio<span>grafía</span></div>
+    <div class="brand"><span class="logo" id="logo"></span>Bibliografía</div>
     <div class="side-scroll">
-      <div class="nav-item" data-nav="all"><span class="icon">📚</span><span class="label">Todos los artículos</span><span class="count" id="count-all"></span></div>
-      <div class="nav-item" data-nav="chats"><span class="icon">💬</span><span class="label">Conversaciones</span></div>
-      <div class="nav-item" data-nav="snippets"><span class="icon">🔖</span><span class="label">Fragmentos guardados</span><span class="count" id="count-snippets"></span></div>
-
-      <div class="side-title">Carpetas <button id="add-root" title="Añadir carpeta">+</button></div>
+      <div id="nav-main"></div>
+      <div class="side-title">Carpetas <button class="icon-btn" id="add-root" title="Añadir carpeta"></button></div>
       <div id="roots"></div>
-
-      <div class="side-title">Listas <button id="add-list" title="Nueva lista">+</button></div>
+      <div class="side-title">Listas <button class="icon-btn" id="add-list" title="Nueva lista"></button></div>
       <div id="lists"></div>
     </div>
-    <div id="jobbox" class="hidden">
-      <div class="row"><div class="job-label" id="job-label"></div><span class="spacer"></span><button class="btn link small" id="job-cancel">Detener</button></div>
+    <div id="jobbox" class="hidden" title="Ver el procesamiento">
+      <div class="job-top"><span id="job-icon"></span><span id="job-label"></span><span class="spacer"></span>
+        <button class="icon-btn" id="job-cancel" title="Detener"></button></div>
       <div class="progress"><div id="job-bar"></div></div>
       <div class="job-detail" id="job-detail"></div>
+      <div class="job-step" id="job-step"></div>
     </div>
     <div class="side-footer">
-      <button class="btn small" id="scan-all" title="Buscar PDFs nuevos en todas las carpetas">⟳ Escanear</button>
-      <button class="btn small" data-nav="settings">⚙︎ Ajustes</button>
+      <button class="btn sm" id="scan-all" title="Buscar PDFs nuevos en todas las carpetas"></button>
+      <button class="btn sm" data-nav="settings" id="btn-settings"></button>
     </div>
   </aside>
   <main id="main"></main>
@@ -43,6 +41,7 @@
 <script src="vendor/katex/katex.min.js"></script>
 <script src="vendor/highlight.min.js"></script>
 <script src="vendor/hljs-extra-languages.min.js"></script>
+<script src="icons.js"></script>
 <script src="render.js"></script>
 <script src="app.js"></script>
 </body>

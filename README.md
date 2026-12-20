@@ -34,7 +34,24 @@ el paquete `google-generativeai` y los modelos `gemini-1.5` ya no existen, y aho
   fórmulas se guardan en LaTeX, así no se pierden.
 - **Crea listas** como «Tesis» o «Artículo en preparación» y añade artículos de cualquier carpeta. Cada lista aparece en la barra
   lateral.
-- **Edita los datos** de un artículo y escribe tus propias notas.
+- **Filtra por estado:** en la biblioteca puedes ver todos los artículos o solo los analizados, los pendientes o los que
+  dieron error. Esto funciona también dentro de cada carpeta o lista y al buscar.
+- **Pantalla «Procesamiento».** Muestra qué falta por analizar, qué falló y por qué:
+  - El progreso en vivo: el artículo actual, el paso en que está (subiendo el PDF, analizando, calculando embeddings) y por
+    qué está esperando, si espera. Por ejemplo: *«Límite de peticiones por minuto — reintento 2/5 (quedan 37 s)»*. También
+    muestra el tiempo restante aproximado.
+  - Los errores agrupados por causa, con una explicación y qué hacer, y un botón para reintentar cada grupo. Las causas
+    posibles son: cuota diaria agotada, límite por minuto, sin conexión, tiempo de espera agotado, servidores saturados,
+    artículo demasiado largo (tokens), PDF demasiado grande o dañado, respuesta bloqueada por «recitación», respuesta
+    cortada, clave no válida y modelo no disponible.
+  - Por cada artículo con error: el paso en que falló, el número de intentos y los detalles técnicos (código HTTP, modelo,
+    cuota, tokens y mensaje original de Google).
+  - Un **diagnóstico de conexión** que comprueba, paso a paso, la clave, la conexión, los modelos y una respuesta de prueba.
+  - El registro de actividad, con la duración y los tokens de cada paso.
+- Si el problema afecta a todos los artículos (cuota diaria, clave, red caída…), el análisis **se pausa y te dice el
+  motivo**, en vez de quedarse intentándolo sin avanzar.
+- **Edita los datos** de un artículo y escribe tus propias notas. La ficha de cada artículo muestra también su historial
+  de procesamiento y, si falló, la causa.
 - **Importa tu `data.json` antiguo.** Si la carpeta tiene el `data.json` del programa anterior, se aprovecha para no gastar cuota de la
   API. Después, en Ajustes, puedes re-analizar esos artículos para obtener también las descripciones de figuras.
 
@@ -83,6 +100,18 @@ borres esa carpeta:
    2. los analiza con Gemini en segundo plano. La barra de la izquierda muestra el progreso y puedes seguir usando la app.
 3. Al abrir la app, busca automáticamente PDFs nuevos. Puedes desactivarlo en Ajustes.
 
+### Si el análisis no termina
+
+Abre **Procesamiento** en la barra lateral. Ahí ves en qué artículo y en qué paso está, o por qué se pausó. Las causas
+más comunes son:
+
+- **Cuota diaria agotada:** espera al día siguiente o cambia el «Modelo para analizar» en Ajustes. Cada modelo tiene su
+  propia cuota.
+- **Límite por minuto:** la app espera y reintenta sola. Si pasa mucho, baja «Peticiones por minuto» en Ajustes.
+- **Tiempo de espera agotado o sin conexión:** es habitual con una conexión lenta y PDFs grandes. Sube «Espera máxima por
+  respuesta» en Ajustes.
+- **Clave no válida o modelo no disponible:** usa «Diagnóstico de conexión» para confirmarlo.
+
 ### Sobre la cuota gratuita de Gemini
 
 El nivel gratuito limita cuántas peticiones puedes hacer por minuto y por día. Con muchos artículos, el primer análisis puede tardar
@@ -117,12 +146,13 @@ bibliografia/
   main.py         abre la ventana (pywebview usa el WebKit de macOS)
   api.py          funciones que llama la interfaz y trabajos en segundo plano
   scanner.py      busca PDFs, los organiza en carpetas y extrae el texto (PyMuPDF)
-  gemini.py       conexión con Gemini (google-genai): análisis, chat, embeddings
+  gemini.py       conexión con Gemini (google-genai): análisis, chat, embeddings, reintentos
+  diagnostics.py  clasifica cada error (cuota, red, tokens…) con su explicación
   processing.py   análisis y embeddings de cada artículo
   search.py       búsqueda rápida, de texto (SQLite FTS5) y semántica (numpy)
   chats.py        conversaciones guardadas en la carpeta de cada artículo
   db.py, config.py
-  web/            interfaz (HTML/CSS/JS) y librerías incluidas sin internet:
+  web/            interfaz (HTML/CSS/JS, iconos SVG propios) y librerías incluidas sin internet:
                   marked, KaTeX, highlight.js, DOMPurify
 tests/test_backend.py   pruebas con un Gemini simulado
 ```
