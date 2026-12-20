@@ -18,7 +18,9 @@ from typing import List
 
 from pydantic import BaseModel, Field
 
-from . import config, db
+from contextlib import contextmanager
+
+from . import config, db, diagnostics
 
 try:
     from google import genai
@@ -33,7 +35,52 @@ MAX_UPLOAD_BYTES = 48 * 1024 * 1024  # la API de archivos acepta PDFs de hasta 5
 
 
 class GeminiError(Exception):
-    pass
+    """Error con diagnóstico: str(exc) es el mensaje y exc.info el detalle."""
+
+    def __init__(self, info_or_message, **extra):
+        if isinstance(info_or_message, dict):
+            info = dict(info_or_message)
+        else:
+            info = diagnostics.make(extra.pop("kind", "unknown"), message=str(info_or_message),
+                                    raw=str(info_or_message))
+        info.update(extra)
+        self.info = info
+        super().__init__(info.get("message") or info.get("title") or "Error")
+
+
+_tls = threading.local()
+
+
+@contextmanager
+def reporting(callback):
+    """Mientras dure, los avisos de espera/reintento se envían a `callback(texto)`."""
+    previous = getattr(_tls, "reporter", None)
+    _tls.reporter = callback
+    try:
+        yield
+    finally:
+        _tls.reporter = previous
+
+
+def report(text):
+    callback = getattr(_tls, "reporter", None)
+    if callback:
+        try:
+            callback(text)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _sleep(seconds, cancel, label):
+    end = time.monotonic() + seconds
+    while True:
+        left = end - time.monotonic()
+        if left <= 0:
+            return
+        if cancel is not None and cancel.is_set():
+            raise GeminiError(diagnostics.make("cancelled"))
+        report(f"{label} (quedan {int(left) + 1} s)")
+        time.sleep(min(1.0, left))
 
 
 # ---------------------------------------------------------------------------
@@ -80,7 +127,7 @@ class RateLimiter:
         self.lock = threading.Lock()
         self.calls = {}
 
-    def wait(self, kind, rpm, tokens=0, tpm=0):
+    def wait(self, kind, rpm, tokens=0, tpm=0, cancel=None):
         if rpm <= 0 and tpm <= 0:
             return
         while True:
@@ -96,7 +143,8 @@ class RateLimiter:
                     q.append((t, tokens))
                     return
                 sleep_for = max(0.5, 60 - (t - q[0][0]) + 0.1)
-            time.sleep(min(sleep_for, 5))
+            limit = f"{rpm} peticiones/min" if not ok_rpm else f"{tpm} tokens/min"
+            _sleep(min(sleep_for, 5), cancel, f"Esperando turno: límite configurado de {limit}")
 
 
 _limiter = RateLimiter()
@@ -107,28 +155,39 @@ def _ascii(text):
     return unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode() or "articulo"
 
 
-def _retry_delay(exc):
-    """Lee el 'retryDelay' que Gemini incluye en los errores 429."""
-    try:
-        text = json.dumps(getattr(exc, "details", None) or {})
-    except (TypeError, ValueError):
-        text = str(exc)
-    m = re.search(r'"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"', text)
-    return float(m.group(1)) if m else None
+def _usage(response, model):
+    meta = getattr(response, "usage_metadata", None)
+    usage = {"model": model}
+    if meta is not None:
+        usage.update(
+            prompt_tokens=getattr(meta, "prompt_token_count", None),
+            output_tokens=getattr(meta, "candidates_token_count", None),
+            thinking_tokens=getattr(meta, "thoughts_token_count", None),
+            total_tokens=getattr(meta, "total_token_count", None),
+        )
+    cands = getattr(response, "candidates", None) or []
+    if cands:
+        usage["finish_reason"] = str(getattr(cands[0], "finish_reason", "") or "").replace("FinishReason.", "")
+    return usage
 
 
-def friendly_error(exc):
-    code = getattr(exc, "code", None)
-    msg = getattr(exc, "message", None) or str(exc)
-    if code in (401, 403) or "API key not valid" in msg or "API_KEY_INVALID" in msg:
-        return "La clave de la API de Gemini no es válida o no tiene permisos. Revísala en Ajustes."
-    if code == 404:
-        return f"Modelo o archivo no encontrado ({msg}). Elige otro modelo en Ajustes."
-    if code == 429:
-        return "Se alcanzó el límite de uso de la API de Gemini (cuota). Espera un poco o revisa tu plan."
-    if code in (500, 502, 503, 504):
-        return "Los servidores de Gemini están saturados ahora mismo. Inténtalo de nuevo en un momento."
-    return f"Error de Gemini: {msg}"
+def _response_problem(response):
+    """Detecta respuestas bloqueadas, cortadas o vacías (no lanzan excepción)."""
+    feedback = getattr(response, "prompt_feedback", None)
+    block = getattr(feedback, "block_reason", None) if feedback else None
+    if block:
+        return diagnostics.make("blocked", raw=f"block_reason={block} {getattr(feedback, 'block_reason_message', '') or ''}")
+    cands = getattr(response, "candidates", None) or []
+    if not cands:
+        return diagnostics.make("parse", message="Gemini devolvió una respuesta vacía.", raw="sin candidatos")
+    reason = str(getattr(cands[0], "finish_reason", "") or "").replace("FinishReason.", "")
+    if reason in ("MAX_TOKENS",):
+        return diagnostics.make("truncated", raw=f"finish_reason={reason}")
+    if reason in ("SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "OTHER", "LANGUAGE"):
+        msg = ("Gemini bloqueó la respuesta por «recitación» (copiaba texto literal del artículo)."
+               if reason == "RECITATION" else f"Gemini bloqueó la respuesta (motivo: {reason}).")
+        return diagnostics.make("blocked", message=msg, raw=f"finish_reason={reason}")
+    return None
 
 
 class GeminiService:
@@ -143,50 +202,58 @@ class GeminiService:
 
     def client(self):
         if genai is None:
-            raise GeminiError("Falta el paquete google-genai. Reinstala la app.")
+            raise GeminiError(diagnostics.make("unknown", message="Falta el paquete google-genai. Reinstala la app."))
         key = config.get_api_key()
         if not key:
-            raise GeminiError("No hay clave de la API de Gemini. Añádela en Ajustes.")
-        if self._client is None or self._client_key != key:
-            self._client = genai.Client(api_key=key)
-            self._client_key = key
+            raise GeminiError(diagnostics.make("auth", message="No hay clave de la API de Gemini. Añádela en Ajustes."))
+        timeout = int(self.settings.get("request_timeout") or 300)
+        signature = (key, timeout)
+        if self._client is None or self._client_key != signature:
+            # Sin límite de tiempo, una conexión que se corta deja la petición colgada para siempre.
+            self._client = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=timeout * 1000))
+            self._client_key = signature
         return self._client
 
     def available(self):
         return genai is not None and bool(config.get_api_key())
 
-    def _call(self, kind, fn, tokens=0, attempts=6, cancel=None):
+    # Cuántas veces se intenta cada tipo de error antes de darlo por perdido.
+    ATTEMPTS = {"rate_limit": 6, "server": 4, "network": 3, "timeout": 2}
+
+    def _call(self, kind, fn, tokens=0, cancel=None, model=None):
+        """Ejecuta una petición con límite de ritmo, reintentos y diagnóstico."""
         s = self.settings
-        rpm = int(s.get("rpm_embed" if kind == "embed" else "rpm_generate") or 0)
-        tpm = int(s.get("tpm_embed") or 0) if kind == "embed" else 0
-        delay = 4.0
-        for attempt in range(attempts):
+        counts = {}
+        delay = 5.0
+        while True:
             if cancel is not None and cancel.is_set():
-                raise GeminiError("Cancelado")
-            _limiter.wait(kind, rpm, tokens, tpm)
+                raise GeminiError(diagnostics.make("cancelled"))
+            if kind == "generate":
+                _limiter.wait(kind, int(s.get("rpm_generate") or 0), cancel=cancel)
+            elif kind == "embed":
+                _limiter.wait(kind, int(s.get("rpm_embed") or 0), tokens, int(s.get("tpm_embed") or 0), cancel=cancel)
             try:
                 return fn()
+            except GeminiError:
+                raise
             except Exception as exc:  # noqa: BLE001
-                code = getattr(exc, "code", None)
-                retryable = code in (429, 500, 502, 503, 504) or isinstance(exc, (ConnectionError, TimeoutError))
-                if genai_errors is not None and isinstance(exc, genai_errors.APIError) and not retryable:
-                    raise GeminiError(friendly_error(exc)) from exc
-                if not retryable or attempt == attempts - 1:
-                    if genai_errors is not None and isinstance(exc, genai_errors.APIError):
-                        raise GeminiError(friendly_error(exc)) from exc
-                    raise GeminiError(f"Error de conexión con Gemini: {exc}") from exc
-                wait = _retry_delay(exc) or delay
-                end = time.monotonic() + min(wait, 120)
-                while time.monotonic() < end:
-                    if cancel is not None and cancel.is_set():
-                        raise GeminiError("Cancelado")
-                    time.sleep(0.5)
+                info = diagnostics.classify(exc, model=model)
+                k = info["kind"]
+                counts[k] = counts.get(k, 0) + 1
+                info["attempts"] = counts[k]
+                limit = self.ATTEMPTS.get(k, 1)
+                if counts[k] >= limit:
+                    if k in ("rate_limit", "network") and limit > 1:
+                        info["stop"] = True  # persiste tras varios reintentos: afecta a todo
+                    raise GeminiError(info) from exc
+                wait = min(info.get("retry_after") or delay, 120)
+                _sleep(wait, cancel, f"{info['title']} — reintento {counts[k]}/{limit - 1}")
                 delay = min(delay * 2, 90)
 
     def list_models(self):
         client = self.client()
         result = []
-        for m in self._call("meta", lambda: list(client.models.list())):
+        for m in self._call("meta", lambda: list(client.models.list())):  # noqa: B023
             name = (m.name or "").replace("models/", "")
             actions = m.supported_actions or []
             result.append({
@@ -199,49 +266,75 @@ class GeminiService:
         result.sort(key=lambda r: r["name"])
         return result
 
+    def ping(self, model):
+        """Petición mínima para comprobar que el modelo responde (gasta 1 petición de cuota)."""
+        client = self.client()
+        resp = self._call("generate", lambda: client.models.generate_content(
+            model=model, contents="Responde solo con la palabra: OK",
+            config=types.GenerateContentConfig(max_output_tokens=1024, temperature=0)), model=model)
+        return (resp.text or "").strip()[:40] or "(vacío)"
+
     # -- archivos --------------------------------------------------------------
-    def ensure_file(self, paper_id, cancel=None):
-        """Sube el PDF a la API de archivos (dura 48 h) y reutiliza la subida."""
+    def prepare_file(self, paper_id, cancel=None):
+        """Sube el PDF a la API de archivos (dura 48 h) y reutiliza la subida.
+
+        Devuelve {"uri", "uploaded", "size", "seconds"}. uri es None si el PDF es
+        demasiado grande y hay que usar el texto extraído."""
         with db.session() as conn:
             row = conn.execute("SELECT path, filename, file_uri, file_name, file_expires FROM papers WHERE id=?",
                                (paper_id,)).fetchone()
         if row is None:
-            raise GeminiError("Artículo no encontrado")
+            raise GeminiError(diagnostics.make("pdf", message="Artículo no encontrado en la base de datos"))
+        path = row["path"]
         if row["file_uri"] and row["file_expires"]:
             try:
                 expires = datetime.fromisoformat(row["file_expires"])
                 if expires - datetime.now(timezone.utc) > timedelta(hours=2):
-                    return row["file_uri"]
+                    return {"uri": row["file_uri"], "uploaded": False, "size": 0, "seconds": 0}
             except ValueError:
                 pass
-        path = row["path"]
         if not path or not os.path.exists(path):
-            raise GeminiError("No se encuentra el PDF en el disco. Vuelve a escanear la carpeta.")
-        if os.path.getsize(path) > MAX_UPLOAD_BYTES:
-            return None
+            raise GeminiError(diagnostics.make(
+                "pdf", message="No se encuentra el PDF en el disco (¿se movió o borró?). Vuelve a escanear la carpeta.",
+                raw=path or ""))
+        size = os.path.getsize(path)
+        if size > MAX_UPLOAD_BYTES:
+            return {"uri": None, "uploaded": False, "size": size, "seconds": 0}
         client = self.client()
+        t0 = time.monotonic()
+        upload_timeout = max(600, int(self.settings.get("request_timeout") or 300)) * 1000
         with _upload_lock:
+            report(f"Subiendo PDF ({size / 1e6:.1f} MB)")
+
             def upload():
                 with open(path, "rb") as f:
                     return client.files.upload(file=f, config={
                         "mime_type": "application/pdf",
-                        "display_name": _ascii(row["filename"])[:120]})
+                        "display_name": _ascii(row["filename"])[:120],
+                        "http_options": {"timeout": upload_timeout}})
             uploaded = self._call("meta", upload, cancel=cancel)
-            for _ in range(60):
+            for i in range(90):
                 state = str(getattr(uploaded, "state", "") or "")
                 if "PROCESSING" not in state:
                     break
-                time.sleep(2)
-                uploaded = self._call("meta", lambda: client.files.get(name=uploaded.name))
-            if "FAILED" in str(getattr(uploaded, "state", "")):
-                raise GeminiError("Gemini no pudo procesar el PDF.")
+                _sleep(2, cancel, "Gemini está procesando el PDF")
+                uploaded = self._call("meta", lambda: client.files.get(name=uploaded.name))  # noqa: B023
+            state = str(getattr(uploaded, "state", ""))
+            if "FAILED" in state or "PROCESSING" in state:
+                err = getattr(uploaded, "error", None)
+                raise GeminiError(diagnostics.make(
+                    "pdf", message="Gemini no pudo procesar el PDF (¿protegido con contraseña o dañado?).",
+                    raw=f"estado={state} {err or ''}"))
         expires = uploaded.expiration_time or (datetime.now(timezone.utc) + timedelta(hours=47))
         if expires.tzinfo is None:
             expires = expires.replace(tzinfo=timezone.utc)
         with db.session() as conn:
             conn.execute("UPDATE papers SET file_uri=?, file_name=?, file_expires=? WHERE id=?",
                          (uploaded.uri, uploaded.name, expires.isoformat(), paper_id))
-        return uploaded.uri
+        return {"uri": uploaded.uri, "uploaded": True, "size": size, "seconds": round(time.monotonic() - t0, 1)}
+
+    def ensure_file(self, paper_id, cancel=None):
+        return self.prepare_file(paper_id, cancel=cancel)["uri"]
 
     def invalidate_file(self, paper_id):
         with db.session() as conn:
@@ -253,10 +346,10 @@ class GeminiService:
         try:
             return fn()
         except GeminiError as exc:
-            cause = exc.__cause__
-            code = getattr(cause, "code", None)
-            text = str(getattr(cause, "message", "") or exc)
-            if code in (400, 403, 404) and "file" in text.lower():
+            info = exc.info
+            text = (info.get("raw") or "").lower()
+            if info.get("code") in (400, 403, 404) and "file" in text:
+                report("El PDF subido caducó; se vuelve a subir")
                 self.invalidate_file(paper_id)
                 return fn()
             raise
@@ -275,16 +368,16 @@ class GeminiService:
 
     # -- análisis de un artículo ---------------------------------------------
     def analyze_paper(self, paper_id, cancel=None):
+        """Devuelve (PaperInfo, uso) donde uso tiene tokens, modelo y motivo de fin."""
         return self.with_file_retry(paper_id, lambda: self._analyze_paper(paper_id, cancel))
 
-    def _analyze_paper(self, paper_id, cancel=None):
-        s = self.settings
-        lang = s.get("summary_language", "same")
+    def _analysis_prompt(self, extra=""):
+        lang = self.settings.get("summary_language", "same")
         lang_rule = {
             "es": "Escribe todos los campos de texto en español.",
             "en": "Write every text field in English.",
         }.get(lang, "Escribe los campos de texto en el mismo idioma que el artículo.")
-        prompt = (
+        return (
             "Analiza el artículo científico adjunto (incluidas sus figuras y tablas) y rellena el esquema.\n"
             "- authors: lista de autores.\n"
             "- keywords: entre 10 y 25 términos: fenómenos físicos, sistemas y materiales, modelos, técnicas "
@@ -293,30 +386,53 @@ class GeminiService:
             "- problem: el problema científico que intentan resolver.\n"
             "- method: cómo lo abordan (modelo, aproximaciones, técnicas, parámetros).\n"
             "- results: resultados principales Y secundarios, concretos (tendencias, valores, dependencias).\n"
-            "- figures: una entrada por CADA figura y tabla. Describe qué magnitud se representa frente a cuál "
-            "(p. ej. 'conductancia G frente al acoplamiento espín-órbita de Rashba α para distintos flujos'), "
-            "qué parámetros varían y qué se concluye. Esto se usará para buscar artículos por su contenido.\n"
-            "Sé específico y técnico. Usa notación LaTeX entre $...$ si hace falta. " + lang_rule
+            "- figures: una entrada por CADA figura y tabla, de 1 a 3 frases. Describe qué magnitud se representa "
+            "frente a cuál (p. ej. 'conductancia G frente al acoplamiento espín-órbita de Rashba α para distintos "
+            "flujos'), qué parámetros varían y qué se concluye. Esto se usará para buscar artículos por su contenido.\n"
+            "Redacta con tus propias palabras (no copies párrafos literales). Sé específico y técnico. "
+            "Usa notación LaTeX entre $...$ si hace falta. " + lang_rule + extra
         )
-        parts = self._paper_parts(paper_id, cancel=cancel) + [types.Part.from_text(text=prompt)]
+
+    def _analyze_paper(self, paper_id, cancel=None):
+        s = self.settings
         client = self.client()
         model = s.get("index_model") or config.DEFAULT_SETTINGS["index_model"]
-        cfg = types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=PaperInfo,
-            temperature=0.2,
-        )
-        response = self._call("generate", lambda: client.models.generate_content(
-            model=model, contents=[types.Content(role="user", parts=parts)], config=cfg), cancel=cancel)
-        info = getattr(response, "parsed", None)
-        if info is None:
-            try:
-                info = PaperInfo.model_validate_json(response.text or "")
-            except Exception as exc:  # noqa: BLE001
-                raise GeminiError(f"Gemini devolvió una respuesta que no se pudo interpretar: {exc}")
-        if isinstance(info, dict):
-            info = PaperInfo.model_validate(info)
-        return info
+        parts = self._paper_parts(paper_id, cancel=cancel)
+        extra = ""
+        last = None
+        for attempt in range(3):
+            report(f"Analizando con {model}" + (f" (intento {attempt + 1})" if attempt else ""))
+            cfg = types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=PaperInfo,
+                temperature=0.2 if attempt == 0 else 0.6,
+                max_output_tokens=24000,
+            )
+            contents = [types.Content(role="user", parts=parts + [types.Part.from_text(text=self._analysis_prompt(extra))])]
+            response = self._call("generate", lambda: client.models.generate_content(  # noqa: B023
+                model=model, contents=contents, config=cfg), cancel=cancel, model=model)
+            usage = _usage(response, model)
+            problem = _response_problem(response)
+            if problem is None:
+                info = getattr(response, "parsed", None)
+                try:
+                    if info is None:
+                        info = PaperInfo.model_validate_json(response.text or "")
+                    elif isinstance(info, dict):
+                        info = PaperInfo.model_validate(info)
+                    return info, usage
+                except Exception as exc:  # noqa: BLE001
+                    problem = diagnostics.make("parse", raw=f"{exc}; texto: {(response.text or '')[:400]}")
+            problem.update(usage=usage, model=model)
+            last = problem
+            if problem["kind"] == "blocked":
+                extra = (" IMPORTANTE: no reproduzcas texto literal del artículo; resume y parafrasea todo "
+                         "con tus propias palabras.")
+            elif problem["kind"] == "truncated":
+                extra = " Sé breve: cada campo como máximo 4 frases y cada figura 1 frase."
+            elif problem["kind"] != "parse":
+                break
+        raise GeminiError(last)
 
     # -- chat ------------------------------------------------------------------
     CHAT_SYSTEM = (
@@ -366,7 +482,7 @@ class GeminiService:
                     on_chunk(text)
             return "".join(pieces)
 
-        text = self._call("generate", run, attempts=3, cancel=cancel)
+        text = self._call("generate", run, cancel=cancel, model=model)
         return text, model
 
     # -- embeddings ------------------------------------------------------------
@@ -384,7 +500,8 @@ class GeminiService:
             def run(part=part):
                 cfg = types.EmbedContentConfig(task_type=task_type, output_dimensionality=dim)
                 return client.models.embed_content(model=model, contents=part, config=cfg)
-            resp = self._call("embed", run, tokens=tokens, cancel=cancel)
+            report(f"Calculando embeddings ({min(start + batch, len(texts))}/{len(texts)} fragmentos)")
+            resp = self._call("embed", run, tokens=tokens, cancel=cancel, model=model)
             vectors.extend(e.values for e in resp.embeddings)
         return vectors
 
@@ -407,7 +524,7 @@ class GeminiService:
         cfg = types.GenerateContentConfig(response_mime_type="application/json",
                                           response_schema=VerdictList, temperature=0.1)
         resp = self._call("generate", lambda: client.models.generate_content(
-            model=model, contents=prompt, config=cfg))
+            model=model, contents=prompt, config=cfg), model=model)
         parsed = getattr(resp, "parsed", None)
         if parsed is None:
             parsed = VerdictList.model_validate_json(resp.text or "{}")

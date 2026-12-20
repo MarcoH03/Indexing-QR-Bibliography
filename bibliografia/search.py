@@ -11,7 +11,8 @@ _cache_lock = threading.Lock()
 _cache = {"valid": False}
 
 LIGHT_COLS = ("id, root_id, path, filename, title, authors, year, venue, doi, keywords, summary, "
-              "n_pages, has_text, meta_status, meta_error, embed_status, missing, added_at, updated_at")
+              "n_pages, has_text, meta_status, meta_error, embed_status, missing, added_at, updated_at, "
+              "error_kind, error_step, fail_count")
 
 
 def invalidate_cache():
@@ -28,9 +29,22 @@ def _filters_sql(filters, alias="p"):
     if filters.get("list_id"):
         where.append(f"{alias}.id IN (SELECT paper_id FROM list_papers WHERE list_id=?)")
         params.append(int(filters["list_id"]))
+    if filters.get("status") in db.STATUS_SQL:
+        where.append(db.status_sql(filters["status"], alias))
     if filters.get("include_missing"):
         where[0] = "1=1"
     return " AND ".join(where), params
+
+
+def status_counts(filters=None):
+    """Número de artículos en cada estado (para los filtros de la biblioteca)."""
+    base = dict(filters or {})
+    base.pop("status", None)
+    where, params = _filters_sql(base)
+    cols = ", ".join(f"SUM(CASE WHEN {db.status_sql(k)} THEN 1 ELSE 0 END) AS {k}" for k in db.STATUS_SQL)
+    with db.session() as conn:
+        row = conn.execute(f"SELECT COUNT(*) AS total, {cols} FROM papers p WHERE {where}", params).fetchone()
+    return {k: (row[k] or 0) for k in row.keys()}
 
 
 def list_papers(filters=None, sort="added"):

@@ -87,7 +87,7 @@ if [ "$MODE" = "--launcher" ] || [ ! -f "$PLIST" ]; then
   <key>CFBundleExecutable</key><string>$APP_NAME</string>
   <key>CFBundleIdentifier</key><string>org.bibliografia.qr</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>2.0.0</string>
+  <key>CFBundleShortVersionString</key><string>2.1.0</string>
   <key>LSMinimumSystemVersion</key><string>10.15</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSRequiresAquaSystemAppearance</key><false/>
@@ -96,7 +96,7 @@ PL
 else
   /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string Bibliografía" "$PLIST" 2>/dev/null || true
   /usr/libexec/PlistBuddy -c "Add :NSRequiresAquaSystemAppearance bool false" "$PLIST" 2>/dev/null || true
-  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 2.0.0" "$PLIST" 2>/dev/null || true
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 2.1.0" "$PLIST" 2>/dev/null || true
   codesign --force --deep --sign - "dist/$APP_NAME.app" >/dev/null 2>&1 || true
 fi
 

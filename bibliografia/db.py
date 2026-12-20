@@ -110,6 +110,19 @@ CREATE TABLE IF NOT EXISTS snippets(
     updated_at TEXT
 );
 
+CREATE TABLE IF NOT EXISTS process_log(
+    id INTEGER PRIMARY KEY,
+    paper_id INTEGER,
+    ts TEXT,
+    step TEXT,
+    ok INTEGER,
+    kind TEXT DEFAULT '',
+    message TEXT DEFAULT '',
+    detail TEXT DEFAULT '',
+    duration REAL
+);
+CREATE INDEX IF NOT EXISTS process_log_paper ON process_log(paper_id);
+
 CREATE TABLE IF NOT EXISTS chats_index(
     chat_id TEXT PRIMARY KEY,
     paper_id INTEGER,
@@ -174,9 +187,61 @@ def nfc(text):
     return unicodedata.normalize("NFC", text or "")
 
 
+# Columnas añadidas en versiones posteriores (las bases de datos antiguas se actualizan solas).
+MIGRATIONS = {
+    "papers": [
+        ("error_kind", "TEXT DEFAULT ''"),
+        ("error_step", "TEXT DEFAULT ''"),
+        ("error_detail", "TEXT DEFAULT ''"),
+        ("error_at", "TEXT"),
+        ("fail_count", "INTEGER DEFAULT 0"),
+        ("analyzed_at", "TEXT"),
+        ("analysis_model", "TEXT DEFAULT ''"),
+        ("analysis_tokens", "INTEGER DEFAULT 0"),
+    ],
+}
+
+# Estado de un artículo a partir de sus columnas (usado en filtros y contadores).
+STATUS_SQL = {
+    "error": "({a}.meta_status='error' OR {a}.embed_status='error')",
+    "analyzed": "({a}.meta_status IN ('done','legacy') AND {a}.embed_status='done')",
+    "pending": "(NOT ({a}.meta_status='error' OR {a}.embed_status='error') AND "
+               "NOT ({a}.meta_status IN ('done','legacy') AND {a}.embed_status='done'))",
+    "legacy": "({a}.meta_status='legacy')",
+}
+
+
+def status_sql(status, alias="p"):
+    return STATUS_SQL[status].replace("{a}", alias)
+
+
+# Mensajes de error de la versión 2.0 (antes de guardar la causa) -> categoría.
+_OLD_MESSAGES = [("clave", "auth"), ("límite de uso", "rate_limit"), ("no encontrado", "model"),
+                 ("saturados", "server"), ("conexión", "network"), ("no se encuentra el pdf", "pdf"),
+                 ("no se pudo leer el pdf", "pdf"), ("no pudo procesar el pdf", "pdf"),
+                 ("no se pudo interpretar", "parse")]
+
+
+def _migrate(conn):
+    for table, columns in MIGRATIONS.items():
+        existing = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        for name, decl in columns:
+            if name not in existing:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+    for row in conn.execute("SELECT id, meta_error FROM papers WHERE meta_status='error' AND "
+                            "COALESCE(error_kind,'')=''").fetchall():
+        text = (row["meta_error"] or "").lower()
+        kind = next((k for needle, k in _OLD_MESSAGES if needle in text), "unknown")
+        conn.execute("UPDATE papers SET error_kind=?, error_step='analysis', fail_count=1, error_detail=? WHERE id=?",
+                     (kind, json.dumps({"kind": kind, "message": row["meta_error"], "raw": row["meta_error"],
+                                        "note": "Error registrado por la versión anterior de la app"},
+                                       ensure_ascii=False), row["id"]))
+
+
 def _init(conn, path):
     global FTS_OK
     conn.executescript(SCHEMA)
+    _migrate(conn)
     try:
         conn.executescript(FTS_SCHEMA.replace("{tok}", "unicode61 remove_diacritics 2"))
     except sqlite3.OperationalError:
@@ -253,6 +318,10 @@ def paper_public(row, light=False):
     d.pop("file_name", None)
     d.pop("file_expires", None)
     try:
+        d["error_detail"] = json.loads(d.get("error_detail") or "{}")
+    except ValueError:
+        d["error_detail"] = {}
+    try:
         d["figures"] = json.loads(d.get("figures") or "[]")
     except ValueError:
         d["figures"] = []
@@ -264,6 +333,6 @@ def paper_public(row, light=False):
 
 def delete_paper(conn, paper_id):
     """Borra un artículo de la base de datos (nunca toca el PDF)."""
-    for table in ("pages", "chunks", "list_papers"):
+    for table in ("pages", "chunks", "list_papers", "process_log"):
         conn.execute(f"DELETE FROM {table} WHERE paper_id=?", (paper_id,))
     conn.execute("DELETE FROM papers WHERE id=?", (paper_id,))
