@@ -1,0 +1,6 @@
+# Probado para macOS 11 (Big Sur) en Mac Intel con Python 3.12/3.13 de python.org.
+google-genai>=1.30
+pywebview>=5.0
+# PyMuPDF 2.x ya no publica versiones para Mac Intel: hay que quedarse en 1.x.
+pymupdf>=1.24,<2
+numpy>=1.26

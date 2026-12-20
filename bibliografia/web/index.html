@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>Bibliografía</title>
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data:; connect-src 'self'">
+<link rel="stylesheet" href="vendor/katex/katex.min.css">
+<link rel="stylesheet" href="vendor/hljs-github.min.css" media="(prefers-color-scheme: light)">
+<link rel="stylesheet" href="vendor/hljs-github-dark.min.css" media="(prefers-color-scheme: dark)">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div id="app">
+  <aside id="sidebar">
+    <div class="brand">Biblio<span>grafía</span></div>
+    <div class="side-scroll">
+      <div class="nav-item" data-nav="all"><span class="icon">📚</span><span class="label">Todos los artículos</span><span class="count" id="count-all"></span></div>
+      <div class="nav-item" data-nav="chats"><span class="icon">💬</span><span class="label">Conversaciones</span></div>
+      <div class="nav-item" data-nav="snippets"><span class="icon">🔖</span><span class="label">Fragmentos guardados</span><span class="count" id="count-snippets"></span></div>
+
+      <div class="side-title">Carpetas <button id="add-root" title="Añadir carpeta">+</button></div>
+      <div id="roots"></div>
+
+      <div class="side-title">Listas <button id="add-list" title="Nueva lista">+</button></div>
+      <div id="lists"></div>
+    </div>
+    <div id="jobbox" class="hidden">
+      <div class="row"><div class="job-label" id="job-label"></div><span class="spacer"></span><button class="btn link small" id="job-cancel">Detener</button></div>
+      <div class="progress"><div id="job-bar"></div></div>
+      <div class="job-detail" id="job-detail"></div>
+    </div>
+    <div class="side-footer">
+      <button class="btn small" id="scan-all" title="Buscar PDFs nuevos en todas las carpetas">⟳ Escanear</button>
+      <button class="btn small" data-nav="settings">⚙︎ Ajustes</button>
+    </div>
+  </aside>
+  <main id="main"></main>
+</div>
+<div id="modal-back" class="hidden"><div class="modal" id="modal"></div></div>
+<div id="toasts"></div>
+<script src="vendor/marked.umd.js"></script>
+<script src="vendor/purify.min.js"></script>
+<script src="vendor/katex/katex.min.js"></script>
+<script src="vendor/highlight.min.js"></script>
+<script src="vendor/hljs-extra-languages.min.js"></script>
+<script src="render.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
